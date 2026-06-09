@@ -2,26 +2,47 @@
 """Build flux-telegram-create.json from embedded route + handler logic."""
 
 import json
+import os
+import sys
 from pathlib import Path
 
-BASE_URL = "http://192.168.80.248:8000"
-TOKEN = "change-me-secret"
-N8N_URL = "https://n8n-uet.izetmolla.com"
+
+def _load_env_file(path: Path) -> None:
+    if not path.exists():
+        return
+    for line in path.read_text().splitlines():
+        line = line.strip()
+        if not line or line.startswith("#") or "=" not in line:
+            continue
+        key, _, val = line.partition("=")
+        val = val.strip().strip('"').strip("'")
+        os.environ.setdefault(key.strip(), val)
+
+
+_load_env_file(Path(__file__).parent / ".env")
+
+BASE_URL = os.getenv("FLUX_API_URL", "http://192.168.80.248:8000").rstrip("/")
+TOKEN = os.getenv("FLUX_BEARER_TOKEN", "change-me-secret")
+N8N_URL = os.getenv("N8N_WEBHOOK_BASE_URL", "https://n8n-uet.izetmolla.com").rstrip("/")
+TELEGRAM_BOT_TOKEN = os.getenv("TELEGRAM_BOT_TOKEN", "")
 CRED = {"telegramApi": {"id": "QvBMEbwPATFj3PSB", "name": "Telegram account UET-SMG"}}
 
 ROUTE_JS = r"""
 const msg = $input.first().json.message;
-const text = (msg.text || '').trim();
+const text = (msg.text || msg.caption || '').trim();
 const chatId = msg.chat.id;
+const userId = msg.from?.id;
+const userFolder = userId != null ? `tg-${userId}` : 'public';
 
 function out(command, extra = {}) {
-  return [{ json: { chat_id: chatId, command, ...extra } }];
+  return [{ json: { chat_id: chatId, user_id: userId, user_folder: userFolder, command, ...extra } }];
 }
 
 if (/^\/help(?:@\w+)?(?:\s|$)/i.test(text)) return out('help');
 if (/^\/health(?:@\w+)?(?:\s|$)/i.test(text)) return out('health');
 if (/^\/models(?:@\w+)?(?:\s|$)/i.test(text)) return out('models');
 if (/^\/available(?:@\w+)?(?:\s|$)/i.test(text)) return out('available');
+if (/^\/myphotos(?:@\w+)?(?:\s|$)/i.test(text)) return out('myphotos');
 
 let m;
 if ((m = text.match(/^\/install(?:@\w+)?\s+(\S+)/i))) return out('install', { model: m[1] });
@@ -73,10 +94,23 @@ if (photos && photos.length) {
   const staticData = $getWorkflowStaticData('global');
   if (!staticData.pendingEdit) staticData.pendingEdit = {};
   const key = String(chatId);
+  const fileId = photos[0].file_id;
+  const caption = (msg.caption || '').trim();
+
+  if (staticData.pendingEdit[key] && !caption) {
+    return out('edit_extra_photo', {});
+  }
+
+  // Photo caption is the edit prompt — start immediately (unless it is a /command)
+  if (caption && !/^\//.test(caption)) {
+    delete staticData.pendingEdit[key];
+    return out('edit_run', { prompt: caption, file_id: fileId });
+  }
+
   if (staticData.pendingEdit[key]) {
     return out('edit_extra_photo', {});
   }
-  staticData.pendingEdit[key] = { file_id: photos[0].file_id, at: Date.now() };
+  staticData.pendingEdit[key] = { file_id: fileId, at: Date.now() };
   return out('edit_await_prompt', {});
 }
 
@@ -101,16 +135,21 @@ return [];
 HANDLER_JS = rf"""
 const baseUrl = '{BASE_URL}'.replace(/\/$/, '');
 const token = '{TOKEN}';
+const telegramToken = {json.dumps(TELEGRAM_BOT_TOKEN)};
 const n8nUrl = '{N8N_URL}';
 const headers = {{ Authorization: `Bearer ${{token}}` }};
 const pollMs = 3000;
 const maxAttempts = 600;
+const myPhotosMax = 30;
 
 const input = $input.first().json;
-const {{ chat_id, command }} = input;
+const {{ chat_id, command, user_folder }} = input;
 
 function ok(reply_type, fields) {{
   return [{{ json: {{ chat_id, status: 'ok', reply_type, ...fields }} }}];
+}}
+function photoItem(caption, image_download_url) {{
+  return {{ json: {{ chat_id, status: 'ok', reply_type: 'photo', caption, image_download_url }} }};
 }}
 function err(text) {{
   return [{{ json: {{ chat_id, status: 'error', reply_type: 'text', text: String(text).slice(0, 4000) }} }}];
@@ -252,13 +291,15 @@ function helpText() {{
   return `FLUX Image Bot — Commands
 
 GENERATION
-/gn prompt — generate to folder public & send photo
+/gn prompt — generate & save to your personal folder
 /create folder "prompt"
 /create folder dev "prompt"
+/myphotos — send all your saved images
 /status job_id
 
 EDIT
-Send a photo → bot asks for prompt → edited image returned
+Send a photo (optional caption = prompt) → edited image returned
+Or send photo, then reply with prompt as a separate message
 /edit_cancel — discard pending photo
 
 MODELS
@@ -291,11 +332,14 @@ API: ${{baseUrl}}/docs`;
 }}
 
 async function downloadTelegramFile(fileId) {{
-  const cred = await this.getCredentials('telegramApi');
-  const botToken = cred.accessToken;
+  if (!telegramToken) {{
+    throw new Error(
+      'TELEGRAM_BOT_TOKEN is not set. Add it to n8n-workspace/.env and run: python3 build-telegram-workflow.py && ./deploy-telegram.sh'
+    );
+  }}
   const fileInfo = await httpRequest.call(this, {{
     method: 'GET',
-    url: `https://api.telegram.org/bot${{botToken}}/getFile?file_id=${{encodeURIComponent(fileId)}}`,
+    url: `https://api.telegram.org/bot${{telegramToken}}/getFile?file_id=${{encodeURIComponent(fileId)}}`,
     json: true,
   }});
   if (!fileInfo.ok) {{
@@ -305,7 +349,7 @@ async function downloadTelegramFile(fileId) {{
   }}
   const fileBytes = await httpRequest.call(this, {{
     method: 'GET',
-    url: `https://api.telegram.org/file/bot${{botToken}}/${{fileInfo.result.file_path}}`,
+    url: `https://api.telegram.org/file/bot${{telegramToken}}/${{fileInfo.result.file_path}}`,
     encoding: 'arraybuffer',
   }});
   return Buffer.from(fileBytes);
@@ -453,7 +497,7 @@ try {{
 
     case 'gn': {{
       const prompt = input.prompt;
-      const folder = 'public';
+      const folder = input.user_folder || user_folder;
       let queued;
       try {{
         queued = await api.call(this, 'POST', '/generate', {{
@@ -478,7 +522,7 @@ try {{
       if (!imageUrl) return err('Generation finished but no image URL returned.');
       return ok('photo', {{
         image_download_url: imageUrl,
-        caption: prompt,
+        caption: `${{prompt}}\\n(saved: ${{folder}})`,
       }});
     }}
 
@@ -546,7 +590,7 @@ try {{
           prompt,
           image_base64: fileBuf.toString('base64'),
           model: 'schnell',
-          folder: 'public',
+          folder: input.user_folder || user_folder,
           strength: 0.85,
         }});
       }} catch (error) {{
@@ -566,10 +610,58 @@ try {{
       }}
       const imageUrl = status.image_url ? `${{baseUrl}}${{status.image_url}}` : null;
       if (!imageUrl) return err('Edit finished but no image URL returned.');
+      const folder = input.user_folder || user_folder;
       return ok('photo', {{
         image_download_url: imageUrl,
-        caption: prompt,
+        caption: `${{prompt}}\\n(saved: ${{folder}})`,
       }});
+    }}
+
+    case 'myphotos': {{
+      const folder = input.user_folder || user_folder;
+      let images = [];
+      try {{
+        images = await api.call(this, 'GET', `/folders/${{folder}}/images`);
+      }} catch (error) {{
+        const msg = error.message || String(error);
+        if (msg.includes('404') || /not found/i.test(msg)) {{
+          return ok('text', {{
+            text: `No photos yet in your folder (${{folder}}).\\n\\nUse /gn prompt or send a photo to edit.`,
+          }});
+        }}
+        return err(formatApiError(error, 'Listing your photos'));
+      }}
+      if (!images.length) {{
+        return ok('text', {{
+          text: `Your folder (${{folder}}) is empty.\\n\\nUse /gn prompt or send a photo to edit.`,
+        }});
+      }}
+      images.sort((a, b) => b.filename.localeCompare(a.filename));
+      const total = images.length;
+      const batch = images.slice(0, myPhotosMax);
+      const items = batch.map((img, i) =>
+        photoItem(`${{i + 1}}/${{total}} — ${{img.filename}}`, `${{baseUrl}}/folders/${{folder}}/images/${{img.filename}}`)
+      );
+      if (total > myPhotosMax) {{
+        items.push({{
+          json: {{
+            chat_id,
+            status: 'ok',
+            reply_type: 'text',
+            text: `Showing ${{myPhotosMax}} of ${{total}} photos from ${{folder}}.\\n\\n/zip ${{folder}} — download all as ZIP`,
+          }},
+        }});
+      }} else {{
+        items.push({{
+          json: {{
+            chat_id,
+            status: 'ok',
+            reply_type: 'text',
+            text: `Sent ${{total}} photo(s) from your folder: ${{folder}}`,
+          }},
+        }});
+      }}
+      return items;
     }}
 
     case 'error':
@@ -613,10 +705,8 @@ workflow = {
             "webhookId": "52e88211-5fe1-49a7-ab1b-6aabab19f69a",
         },
         code_node("e1b2c3d4-0002-4000-8000-000000000002", "Route Command", [260, 0], ROUTE_JS),
-        {
-            **code_node("e1b2c3d4-0003-4000-8000-000000000003", "API Handler", [520, 0], HANDLER_JS, type_version=1),
-            "credentials": CRED,
-        },
+        # v1 Code node exposes this.helpers.httpRequest (v2 sandbox often lacks $helpers).
+        code_node("e1b2c3d4-0003-4000-8000-000000000003", "API Handler", [520, 0], HANDLER_JS, type_version=1),
         {
             "id": "e1b2c3d4-0004-4000-8000-000000000004",
             "name": "Reply Router",
@@ -712,11 +802,11 @@ workflow = {
             "parameters": {
                 "resource": "message",
                 "operation": "sendPhoto",
-                "chatId": "={{ $('API Handler').item.json.chat_id }}",
+                "chatId": "={{ $json.chat_id }}",
                 "binaryData": True,
                 "binaryPropertyName": "data",
                 "additionalFields": {
-                    "caption": "={{ $('API Handler').item.json.caption || '' }}",
+                    "caption": "={{ $json.caption || '' }}",
                 },
             },
             "credentials": CRED,
@@ -745,12 +835,12 @@ workflow = {
             "parameters": {
                 "resource": "message",
                 "operation": "sendDocument",
-                "chatId": "={{ $('API Handler').item.json.chat_id }}",
+                "chatId": "={{ $json.chat_id }}",
                 "binaryData": True,
                 "binaryPropertyName": "data",
                 "additionalFields": {
-                    "caption": "={{ $('API Handler').item.json.caption || '' }}",
-                    "fileName": "={{ $('API Handler').item.json.document_filename || 'download.zip' }}",
+                    "caption": "={{ $json.caption || '' }}",
+                    "fileName": "={{ $json.document_filename || 'download.zip' }}",
                 },
             },
             "credentials": CRED,
@@ -777,3 +867,8 @@ workflow = {
 out = Path(__file__).parent / "workflows" / "flux-telegram-create.json"
 out.write_text(json.dumps(workflow, indent=2, ensure_ascii=False) + "\n")
 print(f"Wrote {out} ({len(workflow['nodes'])} nodes)")
+if not TELEGRAM_BOT_TOKEN:
+    print(
+        "Warning: TELEGRAM_BOT_TOKEN not set in n8n-workspace/.env — photo edit downloads will fail.",
+        file=sys.stderr,
+    )

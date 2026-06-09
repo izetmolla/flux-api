@@ -39,6 +39,9 @@ if [[ ! -f "${WORKFLOW_JSON}" ]]; then
   exit 1
 fi
 
+echo "Building workflow from build-telegram-workflow.py..."
+python3 "${SCRIPT_DIR}/build-telegram-workflow.py"
+
 n8n_curl() {
   curl -sS -w "\n%{http_code}" "$@"
 }
@@ -99,7 +102,8 @@ while [[ "${attempt}" -le "${N8N_ACTIVATE_RETRIES}" ]]; do
 
   if [[ "${code}" == "200" ]] && echo "${body}" | grep -q '"active":true'; then
     echo "✓ Published: FLUX API — Telegram Bot (${WORKFLOW_ID})"
-    echo "  /gn prompt — generates to folder public and sends photo"
+    echo "  /gn prompt — generates to user folder tg-<id> and sends photo"
+    echo "  /myphotos — sends all images from your personal folder"
     exit 0
   fi
 

@@ -18,20 +18,29 @@ Send `/help` in chat for the live command list.
 
 | Command | Description |
 |---------|-------------|
-| `/gn prompt` | Quick generate — saves to **public** folder, sends photo in chat |
+| `/gn prompt` | Quick generate — saves to **your folder** (`tg-<user_id>`), sends photo |
 | `/create folder "prompt"` | Generate 1024×1024 image (default model: schnell) |
 | `/create folder dev "prompt"` | Generate with FLUX dev model |
+| `/myphotos` | Send all images from your personal folder |
 | `/status job_id` | Poll a generation job |
 
 ### Edit (img2img)
 
 | Command / action | Description |
 |------------------|-------------|
-| Send a **photo** | Bot saves first photo, asks for edit prompt |
-| Plain text reply | Runs img2img edit, sends result to chat |
+| Send a **photo with caption** | Caption is used as the edit prompt; edit starts immediately |
+| Send a **photo** (no caption) | Bot asks for a prompt; reply with plain text |
+| Plain text reply | Runs img2img edit when a photo is pending |
 | `/edit_cancel` | Discard pending photo |
 
 If you send multiple photos while one is pending, only the first is kept; extras are ignored.
+
+**Setup:** add `TELEGRAM_BOT_TOKEN` (from @BotFather) to `n8n-workspace/.env`, then rebuild and deploy:
+
+```bash
+python3 build-telegram-workflow.py
+./deploy-telegram.sh
+```
 
 ### Models
 
