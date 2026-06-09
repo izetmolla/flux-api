@@ -38,6 +38,8 @@ import shutil
 import asyncio
 import zipfile
 import threading
+import time
+import gc
 from collections import deque
 from dataclasses import dataclass
 import httpx
@@ -71,6 +73,11 @@ DEFAULT_CFG    = float(os.getenv("DEFAULT_CFG", "0.0"))     # Schnell default
 DEFAULT_WIDTH  = int(os.getenv("DEFAULT_WIDTH", "512"))
 DEFAULT_HEIGHT = int(os.getenv("DEFAULT_HEIGHT", "512"))
 DEFAULT_EDIT_STRENGTH = float(os.getenv("DEFAULT_EDIT_STRENGTH", "0.85"))
+# Unload pipelines from VRAM after this many minutes without a queued generate/edit job.
+# Set to 0 to disable idle unload.
+MODEL_IDLE_UNLOAD_MINUTES = int(os.getenv("MODEL_IDLE_UNLOAD_MINUTES", "20"))
+MODEL_IDLE_UNLOAD_SEC = MODEL_IDLE_UNLOAD_MINUTES * 60 if MODEL_IDLE_UNLOAD_MINUTES > 0 else 0
+IDLE_UNLOAD_POLL_SEC = min(60, max(15, MODEL_IDLE_UNLOAD_SEC // 4 or 15))
 
 IMAGES_DIR.mkdir(parents=True, exist_ok=True)
 UPLOADS_DIR.mkdir(parents=True, exist_ok=True)
@@ -105,6 +112,11 @@ _pipe_locks:    dict[str, threading.Lock] = {k: threading.Lock() for k in MODEL_
 # Download progress tracking (model_key → status dict)
 _download_status: dict[str, dict] = {}
 _download_lock = threading.Lock()
+
+# Idle unload — track last generate/edit prompt submission
+_last_prompt_at: float = time.monotonic()
+_activity_lock = threading.Lock()
+_idle_unload_worker_started = False
 
 # ── Helpers ───────────────────────────────────────────────────────────────────
 
@@ -289,6 +301,77 @@ def get_img2img_pipeline(model_key: str, job_id: str | None = None):
         _img2img_pipes[model_key] = pipe
         print(f"[FLUX] Img2img pipeline ready: {model_key}")
     return _img2img_pipes[model_key]
+
+
+def _touch_prompt_activity():
+    """Record that a generate/edit job was submitted (resets idle unload timer)."""
+    global _last_prompt_at
+    with _activity_lock:
+        _last_prompt_at = time.monotonic()
+
+
+def _seconds_since_last_prompt() -> float:
+    with _activity_lock:
+        return time.monotonic() - _last_prompt_at
+
+
+def _unload_all_pipelines() -> list[str]:
+    """Remove all loaded pipelines from memory and free GPU cache."""
+    freed: list[str] = []
+    for model_key in MODEL_REGISTRY:
+        lock = _pipe_locks.setdefault(model_key, threading.Lock())
+        with lock:
+            if model_key in _pipes:
+                del _pipes[model_key]
+                freed.append(f"{model_key}:txt2img")
+            if model_key in _img2img_pipes:
+                del _img2img_pipes[model_key]
+                freed.append(f"{model_key}:img2img")
+    if freed:
+        gc.collect()
+        if torch.cuda.is_available():
+            torch.cuda.empty_cache()
+            if hasattr(torch.cuda, "ipc_collect"):
+                torch.cuda.ipc_collect()
+        print(f"[FLUX] Idle unload — freed VRAM: {', '.join(freed)}")
+    return freed
+
+
+def _maybe_unload_idle_pipelines():
+    """Unload cached pipelines when no prompts arrived within the idle window."""
+    if MODEL_IDLE_UNLOAD_SEC <= 0:
+        return
+    if _seconds_since_last_prompt() < MODEL_IDLE_UNLOAD_SEC:
+        return
+    with _gen_queue_lock:
+        if _current_job_id or _pending_generation:
+            return
+        if not _pipes and not _img2img_pipes:
+            return
+        _unload_all_pipelines()
+
+
+def _idle_unload_worker():
+    """Background thread: periodically unload models after idle timeout."""
+    while True:
+        time.sleep(IDLE_UNLOAD_POLL_SEC)
+        try:
+            _maybe_unload_idle_pipelines()
+        except Exception as e:
+            print(f"[FLUX] Idle unload check failed: {e}")
+
+
+def _ensure_idle_unload_worker():
+    global _idle_unload_worker_started
+    if MODEL_IDLE_UNLOAD_SEC <= 0 or _idle_unload_worker_started:
+        return
+    t = threading.Thread(target=_idle_unload_worker, daemon=True, name="flux-idle-unload")
+    t.start()
+    _idle_unload_worker_started = True
+    print(
+        f"[FLUX] Idle unload enabled — pipelines evicted after "
+        f"{MODEL_IDLE_UNLOAD_MINUTES} min without generate/edit prompts"
+    )
 
 
 def _round_dim(n: int) -> int:
@@ -488,6 +571,7 @@ def _generation_worker():
 
 def _ensure_generation_worker():
     global _gen_worker_started
+    _ensure_idle_unload_worker()
     with _gen_queue_lock:
         if _gen_worker_started:
             return
@@ -498,6 +582,7 @@ def _ensure_generation_worker():
 
 def _enqueue_job(job_id: str, kind: str, req: object) -> int:
     """Add a job to the FIFO queue. Returns jobs_ahead (0 = next when queue drains)."""
+    _touch_prompt_activity()
     _ensure_generation_worker()
     with _gen_queue_cond:
         jobs_ahead = len(_pending_generation) + (1 if _current_job_id else 0)
@@ -541,6 +626,11 @@ All endpoints (except `/health`) require `Authorization: Bearer <token>`.
 
 if STATIC_DIR.is_dir():
     app.mount("/static", StaticFiles(directory=str(STATIC_DIR)), name="static")
+
+
+@app.on_event("startup")
+async def _startup_idle_unload():
+    _ensure_idle_unload_worker()
 
 
 @app.get("/", include_in_schema=False)
@@ -1736,11 +1826,14 @@ async def health():
     folders = [p for p in IMAGES_DIR.iterdir() if p.is_dir()] if IMAGES_DIR.exists() else []
     gpu = _gpu_info()
     active = sum(1 for j in jobs.values() if j["status"] in ("queued", "running"))
+    idle_sec = round(_seconds_since_last_prompt(), 1)
     return {
         "status":          "ok",
         "default_model":   DEFAULT_MODEL_KEY,
         "models_cached":   {k: is_model_cached(k) for k in MODEL_REGISTRY},
         "models_loaded":   list(set(_pipes.keys()) | set(_img2img_pipes.keys())),
+        "idle_unload_min": MODEL_IDLE_UNLOAD_MINUTES if MODEL_IDLE_UNLOAD_SEC > 0 else None,
+        "seconds_since_last_prompt": idle_sec,
         "cuda_available":  gpu["cuda_available"],
         "gpu":             gpu.get("device"),
         "gpu_arch":        gpu.get("arch"),

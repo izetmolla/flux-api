@@ -91,6 +91,9 @@ services:
       DEFAULT_WIDTH:  ${DEFAULT_WIDTH:-512}
       DEFAULT_HEIGHT: ${DEFAULT_HEIGHT:-512}
 
+      # Unload FLUX pipelines from VRAM after N minutes without generate/edit jobs (0 = off)
+      MODEL_IDLE_UNLOAD_MINUTES: ${MODEL_IDLE_UNLOAD_MINUTES:-20}
+
       # Storage — must match volume mounts below
       IMAGES_DIR: /data/images
       UPLOADS_DIR: /data/uploads
