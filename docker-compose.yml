@@ -93,6 +93,7 @@ services:
 
       # Storage — must match volume mounts below
       IMAGES_DIR: /data/images
+      UPLOADS_DIR: /data/uploads
 
     # ── Volume mounts ─────────────────────────────────────────────────────────
     #
@@ -106,6 +107,7 @@ services:
     #
     volumes:
       - ./data/images:/data/images
+      - ./data/uploads:/data/uploads
       - ./data/models:/data/models
       - ./data/loras:/data/loras:ro
       - ./data/logs:/data/logs

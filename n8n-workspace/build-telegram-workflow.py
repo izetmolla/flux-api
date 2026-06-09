@@ -66,6 +66,34 @@ if ((m = text.match(/^\/create(?:@\w+)?\s+(\S+)\s+(.+)/i))) {
   return out('create', { folder, model, prompt });
 }
 
+if (/^\/edit_cancel(?:@\w+)?(?:\s|$)/i.test(text)) return out('edit_cancel', {});
+
+const photos = msg.photo;
+if (photos && photos.length) {
+  const staticData = $getWorkflowStaticData('global');
+  if (!staticData.pendingEdit) staticData.pendingEdit = {};
+  const key = String(chatId);
+  if (staticData.pendingEdit[key]) {
+    return out('edit_extra_photo', {});
+  }
+  staticData.pendingEdit[key] = { file_id: photos[0].file_id, at: Date.now() };
+  return out('edit_await_prompt', {});
+}
+
+if (text && !/^\//.test(text)) {
+  const staticData = $getWorkflowStaticData('global');
+  const pending = staticData.pendingEdit?.[String(chatId)];
+  if (pending) {
+    const age = Date.now() - (pending.at || 0);
+    if (age > 10 * 60 * 1000) {
+      delete staticData.pendingEdit[String(chatId)];
+      return out('error', { text: 'Your photo upload expired (10 min). Send a new photo to start editing.' });
+    }
+    delete staticData.pendingEdit[String(chatId)];
+    return out('edit_run', { prompt: text.trim(), file_id: pending.file_id });
+  }
+}
+
 if (/^\//.test(text)) return out('error', { text: 'Unknown command. Send /help for the full command list.' });
 return [];
 """.strip()
@@ -81,7 +109,85 @@ const maxAttempts = 600;
 const input = $input.first().json;
 const {{ chat_id, command }} = input;
 
-async function httpRequest(opts) {{
+function ok(reply_type, fields) {{
+  return [{{ json: {{ chat_id, status: 'ok', reply_type, ...fields }} }}];
+}}
+function err(text) {{
+  return [{{ json: {{ chat_id, status: 'error', reply_type: 'text', text: String(text).slice(0, 4000) }} }}];
+}}
+function formatApiError(error, context) {{
+  const parts = [];
+  if (context) parts.push(context);
+
+  let status = error.statusCode ?? error.httpCode ?? error.status ?? null;
+  let detail = null;
+
+  const tryParseDetail = (value) => {{
+    if (value == null) return null;
+    if (typeof value === 'string') {{
+      const trimmed = value.trim();
+      if (trimmed.startsWith('{{') || trimmed.startsWith('[')) {{
+        try {{
+          return tryParseDetail(JSON.parse(trimmed));
+        }} catch {{
+          return trimmed;
+        }}
+      }}
+      const jsonMatch = trimmed.match(/\\{{[\\s\\S]*\\}}/);
+      if (jsonMatch) {{
+        try {{
+          return tryParseDetail(JSON.parse(jsonMatch[0]));
+        }} catch {{
+          return trimmed;
+        }}
+      }}
+      return trimmed;
+    }}
+    if (Array.isArray(value)) {{
+      return value
+        .map((item) => {{
+          if (typeof item === 'string') return item;
+          if (item && typeof item === 'object') {{
+            const loc = Array.isArray(item.loc) ? item.loc.join('.') : '';
+            const msg = item.msg || item.message || JSON.stringify(item);
+            return loc ? `${{loc}}: ${{msg}}` : msg;
+          }}
+          return String(item);
+        }})
+        .join('\\n');
+    }}
+    if (typeof value === 'object') {{
+      if (value.detail != null) return tryParseDetail(value.detail);
+      if (value.message != null) return tryParseDetail(value.message);
+      if (value.error != null) return tryParseDetail(value.error);
+      return JSON.stringify(value);
+    }}
+    return String(value);
+  }};
+
+  const candidates = [
+    error.response?.body,
+    error.response?.data,
+    error.response?.content,
+    error.body,
+    error.description,
+    error.cause?.response?.body,
+    error.cause?.response?.data,
+    error.error,
+    error.message,
+  ];
+
+  for (const candidate of candidates) {{
+    detail = tryParseDetail(candidate);
+    if (detail) break;
+  }}
+
+  if (status) parts.push(`HTTP ${{status}}`);
+  parts.push(detail || error.message || String(error));
+  return parts.join('\\n\\n');
+}}
+
+async function rawHttpRequest(opts) {{
   if (typeof $helpers !== 'undefined' && $helpers.httpRequest) {{
     return $helpers.httpRequest(opts);
   }}
@@ -93,33 +199,53 @@ async function httpRequest(opts) {{
   );
 }}
 
-function ok(reply_type, fields) {{
-  return [{{ json: {{ chat_id, status: 'ok', reply_type, ...fields }} }}];
+async function httpRequest(opts) {{
+  try {{
+    return await rawHttpRequest.call(this, opts);
+  }} catch (error) {{
+    const label = opts.method && opts.url ? `${{opts.method}} ${{opts.url}}` : 'HTTP request';
+    throw new Error(formatApiError(error, label));
+  }}
 }}
-function err(text) {{
-  return [{{ json: {{ chat_id, status: 'error', reply_type: 'text', text }} }}];
+
+async function api(method, path, body) {{
+  const opts = {{ method, url: `${{baseUrl}}${{path}}`, headers, json: true }};
+  if (body !== undefined) opts.body = body;
+  return httpRequest.call(this, opts);
 }}
+
 function formatBytes(n) {{
   if (n == null) return '?';
   if (n >= 1024 * 1024) return `${{(n / 1024 / 1024).toFixed(1)}} MB`;
   if (n >= 1024) return `${{(n / 1024).toFixed(1)}} KB`;
   return `${{n}} B`;
 }}
-
-async function api(method, path, body) {{
-  const opts = {{ method, url: `${{baseUrl}}${{path}}`, headers, json: true }};
-  if (body !== undefined) opts.body = body;
-  return httpRequest(opts);
-}}
-
 async function pollJob(jobId) {{
-  let status = await api('GET', `/status/${{jobId}}`);
+  let status;
+  try {{
+    status = await api.call(this, 'GET', `/status/${{jobId}}`);
+  }} catch (error) {{
+    throw new Error(formatApiError(error, `Polling job ${{jobId}}`));
+  }}
   for (let i = 0; i < maxAttempts; i++) {{
     if (status.status === 'done' || status.status === 'failed') break;
     await new Promise((r) => setTimeout(r, pollMs));
-    status = await api('GET', `/status/${{jobId}}`);
+    try {{
+      status = await api.call(this, 'GET', `/status/${{jobId}}`);
+    }} catch (error) {{
+      throw new Error(formatApiError(error, `Polling job ${{jobId}}`));
+    }}
   }}
   return status;
+}}
+
+function jobFailure(label, status, jobId) {{
+  const lines = [`${{label}} failed`, `Job: ${{jobId}}`];
+  if (status?.model) lines.push(`Model: ${{status.model}}`);
+  if (status?.phase) lines.push(`Phase: ${{status.phase}}`);
+  if (status?.error) lines.push(`Error: ${{status.error}}`);
+  else lines.push('Error: Unknown error (no details returned by API)');
+  return lines.join('\\n\\n');
 }}
 
 function helpText() {{
@@ -130,6 +256,10 @@ GENERATION
 /create folder "prompt"
 /create folder dev "prompt"
 /status job_id
+
+EDIT
+Send a photo → bot asks for prompt → edited image returned
+/edit_cancel — discard pending photo
 
 MODELS
 /models — cache & download status
@@ -158,6 +288,27 @@ Examples:
 /show fox-sketches 20250609_120000_123456.png
 
 API: ${{baseUrl}}/docs`;
+}}
+
+async function downloadTelegramFile(fileId) {{
+  const cred = await this.getCredentials('telegramApi');
+  const botToken = cred.accessToken;
+  const fileInfo = await httpRequest.call(this, {{
+    method: 'GET',
+    url: `https://api.telegram.org/bot${{botToken}}/getFile?file_id=${{encodeURIComponent(fileId)}}`,
+    json: true,
+  }});
+  if (!fileInfo.ok) {{
+    throw new Error(
+      `Telegram getFile failed${{fileInfo.description ? `: ${{fileInfo.description}}` : ''}}`
+    );
+  }}
+  const fileBytes = await httpRequest.call(this, {{
+    method: 'GET',
+    url: `https://api.telegram.org/file/bot${{botToken}}/${{fileInfo.result.file_path}}`,
+    encoding: 'arraybuffer',
+  }});
+  return Buffer.from(fileBytes);
 }}
 
 try {{
@@ -222,13 +373,20 @@ try {{
     }}
 
     case 'status': {{
-      const job = await api('GET', `/status/${{input.job_id}}`);
+      let job;
+      try {{
+        job = await api.call(this, 'GET', `/status/${{input.job_id}}`);
+      }} catch (error) {{
+        return err(formatApiError(error, `Status for job ${{input.job_id}}`));
+      }}
       const lines = [
         `Job: ${{job.job_id}}`,
+        `Type: ${{job.job_type || 'generate'}}`,
         `Status: ${{job.status}}`,
         `Model: ${{job.model}}`,
         `Prompt: ${{job.prompt}}`,
       ];
+      if (job.strength != null) lines.push(`Strength: ${{job.strength}}`);
       if (job.folder) lines.push(`Folder: ${{job.folder}}`);
       if (job.filename) lines.push(`File: ${{job.filename}}`);
       if (job.error) lines.push(`Error: ${{job.error}}`);
@@ -296,12 +454,22 @@ try {{
     case 'gn': {{
       const prompt = input.prompt;
       const folder = 'public';
-      const queued = await api('POST', '/generate', {{
-        prompt, model: 'schnell', folder, width: 1024, height: 1024,
-      }});
-      const status = await pollJob(queued.job_id);
+      let queued;
+      try {{
+        queued = await api.call(this, 'POST', '/generate', {{
+          prompt, model: 'schnell', folder, width: 1024, height: 1024,
+        }});
+      }} catch (error) {{
+        return err(formatApiError(error, 'Submitting generation job'));
+      }}
+      let status;
+      try {{
+        status = await pollJob.call(this, queued.job_id);
+      }} catch (error) {{
+        return err(error.message || String(error));
+      }}
       if (status.status === 'failed') {{
-        return err(`Generation failed.\\n\\n${{status.error || 'Unknown error'}}`);
+        return err(jobFailure('Generation', status, queued.job_id));
       }}
       if (status.status !== 'done') {{
         return err(`Timed out waiting for job ${{queued.job_id}}. Try /status ${{queued.job_id}}`);
@@ -316,12 +484,22 @@ try {{
 
     case 'create': {{
       const {{ folder, prompt, model }} = input;
-      const queued = await api('POST', '/generate', {{
-        prompt, model, folder, width: 1024, height: 1024,
-      }});
-      const status = await pollJob(queued.job_id);
+      let queued;
+      try {{
+        queued = await api.call(this, 'POST', '/generate', {{
+          prompt, model, folder, width: 1024, height: 1024,
+        }});
+      }} catch (error) {{
+        return err(formatApiError(error, 'Submitting generation job'));
+      }}
+      let status;
+      try {{
+        status = await pollJob.call(this, queued.job_id);
+      }} catch (error) {{
+        return err(error.message || String(error));
+      }}
       if (status.status === 'failed') {{
-        return err(`Generation failed.\\n\\n${{status.error || 'Unknown error'}}`);
+        return err(jobFailure('Generation', status, queued.job_id));
       }}
       if (status.status !== 'done') {{
         return err(`Timed out waiting for job ${{queued.job_id}}. Try /status ${{queued.job_id}}`);
@@ -334,6 +512,66 @@ try {{
       }});
     }}
 
+    case 'edit_await_prompt':
+      return ok('text', {{
+        text: 'Photo received. Send your edit prompt as a plain message.\\n\\n/edit_cancel — discard this photo',
+      }});
+
+    case 'edit_extra_photo':
+      return ok('text', {{
+        text: 'Using your first photo — extra photos ignored.\\n\\nSend your edit prompt when ready, or /edit_cancel to start over.',
+      }});
+
+    case 'edit_cancel': {{
+      const staticData = $getWorkflowStaticData('global');
+      if (staticData.pendingEdit?.[String(chat_id)]) {{
+        delete staticData.pendingEdit[String(chat_id)];
+        return ok('text', {{ text: 'Pending edit cancelled.' }});
+      }}
+      return ok('text', {{ text: 'No pending photo to cancel.' }});
+    }}
+
+    case 'edit_run': {{
+      const {{ prompt, file_id }} = input;
+      if (!prompt) return err('Prompt is required.');
+      let fileBuf;
+      try {{
+        fileBuf = await downloadTelegramFile.call(this, file_id);
+      }} catch (error) {{
+        return err(formatApiError(error, 'Downloading photo from Telegram'));
+      }}
+      let queued;
+      try {{
+        queued = await api.call(this, 'POST', '/edit/json', {{
+          prompt,
+          image_base64: fileBuf.toString('base64'),
+          model: 'schnell',
+          folder: 'public',
+          strength: 0.85,
+        }});
+      }} catch (error) {{
+        return err(formatApiError(error, 'Submitting edit job'));
+      }}
+      let status;
+      try {{
+        status = await pollJob.call(this, queued.job_id);
+      }} catch (error) {{
+        return err(error.message || String(error));
+      }}
+      if (status.status === 'failed') {{
+        return err(jobFailure('Edit', status, queued.job_id));
+      }}
+      if (status.status !== 'done') {{
+        return err(`Timed out waiting for job ${{queued.job_id}}. Try /status ${{queued.job_id}}`);
+      }}
+      const imageUrl = status.image_url ? `${{baseUrl}}${{status.image_url}}` : null;
+      if (!imageUrl) return err('Edit finished but no image URL returned.');
+      return ok('photo', {{
+        image_download_url: imageUrl,
+        caption: prompt,
+      }});
+    }}
+
     case 'error':
       return err(input.text || 'Invalid command.');
 
@@ -341,7 +579,7 @@ try {{
       return err(`Unhandled command: ${{command}}`);
   }}
 }} catch (error) {{
-  return err(error.message || String(error));
+  return err(formatApiError(error, command ? `Command: /${{command}}` : 'Unexpected error'));
 }}
 """.strip()
 
@@ -375,8 +613,10 @@ workflow = {
             "webhookId": "52e88211-5fe1-49a7-ab1b-6aabab19f69a",
         },
         code_node("e1b2c3d4-0002-4000-8000-000000000002", "Route Command", [260, 0], ROUTE_JS),
-        # v1 Code node exposes this.helpers.httpRequest (v2 sandbox often lacks $helpers).
-        code_node("e1b2c3d4-0003-4000-8000-000000000003", "API Handler", [520, 0], HANDLER_JS, type_version=1),
+        {
+            **code_node("e1b2c3d4-0003-4000-8000-000000000003", "API Handler", [520, 0], HANDLER_JS, type_version=1),
+            "credentials": CRED,
+        },
         {
             "id": "e1b2c3d4-0004-4000-8000-000000000004",
             "name": "Reply Router",

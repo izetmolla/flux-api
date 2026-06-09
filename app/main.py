@@ -9,6 +9,8 @@ Models
 
 Generation
   POST /generate                  — queue a job; choose model per-request
+  POST /edit                      — upload image + prompt; queue img2img edit job
+  POST /edit/json                 — same as /edit but image as base64 JSON body
 
 Jobs
   GET  /jobs                      — list queued/running jobs with progress %
@@ -27,6 +29,7 @@ System
   GET  /health                    — no auth required
 """
 
+import base64
 import io
 import os
 import re
@@ -36,6 +39,7 @@ import asyncio
 import zipfile
 import threading
 from collections import deque
+from dataclasses import dataclass
 import httpx
 import torch
 
@@ -44,7 +48,8 @@ from datetime import datetime
 from typing import Optional
 from enum import Enum
 
-from fastapi import FastAPI, HTTPException, Depends, BackgroundTasks
+from PIL import Image
+from fastapi import FastAPI, HTTPException, Depends, BackgroundTasks, File, UploadFile, Form
 from fastapi.security import HTTPBearer, HTTPAuthorizationCredentials
 from fastapi.openapi.docs import get_swagger_ui_html
 from fastapi.responses import FileResponse, RedirectResponse, StreamingResponse
@@ -57,6 +62,7 @@ STATIC_DIR = Path(__file__).resolve().parent.parent / "static"
 BEARER_TOKEN   = os.getenv("BEARER_TOKEN", "change-me-secret")
 HF_TOKEN       = os.getenv("HUGGING_FACE_HUB_TOKEN") or os.getenv("HF_TOKEN") or None
 IMAGES_DIR     = Path(os.getenv("IMAGES_DIR", "/data/images"))
+UPLOADS_DIR    = Path(os.getenv("UPLOADS_DIR", "/data/uploads"))
 HF_CACHE_DIR   = Path(os.getenv("HF_HOME",    "/data/models"))
 LORA_PATH      = os.getenv("LORA_PATH", "")
 LORA_SCALE     = float(os.getenv("LORA_SCALE", "0.85"))
@@ -64,8 +70,10 @@ DEFAULT_STEPS  = int(os.getenv("DEFAULT_STEPS", "4"))       # Schnell default
 DEFAULT_CFG    = float(os.getenv("DEFAULT_CFG", "0.0"))     # Schnell default
 DEFAULT_WIDTH  = int(os.getenv("DEFAULT_WIDTH", "512"))
 DEFAULT_HEIGHT = int(os.getenv("DEFAULT_HEIGHT", "512"))
+DEFAULT_EDIT_STRENGTH = float(os.getenv("DEFAULT_EDIT_STRENGTH", "0.85"))
 
 IMAGES_DIR.mkdir(parents=True, exist_ok=True)
+UPLOADS_DIR.mkdir(parents=True, exist_ok=True)
 HF_CACHE_DIR.mkdir(parents=True, exist_ok=True)
 
 # ── Model registry ────────────────────────────────────────────────────────────
@@ -90,8 +98,9 @@ MODEL_REGISTRY = {
 DEFAULT_MODEL_KEY = os.getenv("DEFAULT_MODEL", "schnell")
 
 # ── Pipeline cache  (one loaded pipe per model key) ───────────────────────────
-_pipes:      dict[str, object]       = {}
-_pipe_locks: dict[str, threading.Lock] = {k: threading.Lock() for k in MODEL_REGISTRY}
+_pipes:         dict[str, object]       = {}
+_img2img_pipes: dict[str, object]       = {}
+_pipe_locks:    dict[str, threading.Lock] = {k: threading.Lock() for k in MODEL_REGISTRY}
 
 # Download progress tracking (model_key → status dict)
 _download_status: dict[str, dict] = {}
@@ -233,6 +242,75 @@ def get_pipeline(model_key: str, job_id: str | None = None):
     return _pipes[model_key]
 
 
+def get_img2img_pipeline(model_key: str, job_id: str | None = None):
+    """Load (and cache) an img2img pipeline for the given model key."""
+    if model_key in _img2img_pipes:
+        return _img2img_pipes[model_key]
+
+    lock = _pipe_locks.setdefault(model_key, threading.Lock())
+    with lock:
+        if model_key in _img2img_pipes:
+            return _img2img_pipes[model_key]
+
+        from diffusers import FluxImg2ImgPipeline
+        info    = MODEL_REGISTRY[model_key]
+        hf_repo = info["hf_repo"]
+
+        if job_id:
+            _touch_job(job_id, phase="loading_pipeline", progress_percent=5.0)
+
+        print(f"[FLUX] Loading img2img pipeline: {model_key} ({hf_repo})")
+        pipe = FluxImg2ImgPipeline.from_pretrained(
+            hf_repo,
+            torch_dtype=torch.bfloat16,
+            cache_dir=str(HF_CACHE_DIR),
+            token=HF_TOKEN,
+        )
+
+        if job_id:
+            _touch_job(job_id, progress_percent=10.0)
+
+        if not torch.cuda.is_available():
+            raise RuntimeError("CUDA is not available — cannot load FLUX pipeline on GPU")
+
+        if os.getenv("FLUX_FULL_GPU", "").lower() in ("1", "true", "yes"):
+            pipe.to("cuda")
+        else:
+            pipe.enable_model_cpu_offload()
+
+        if job_id:
+            _touch_job(job_id, progress_percent=15.0)
+
+        if LORA_PATH:
+            print(f"[FLUX] Attaching LoRA: {LORA_PATH}")
+            pipe.load_lora_weights(LORA_PATH)
+            pipe.fuse_lora(lora_scale=LORA_SCALE)
+
+        _img2img_pipes[model_key] = pipe
+        print(f"[FLUX] Img2img pipeline ready: {model_key}")
+    return _img2img_pipes[model_key]
+
+
+def _round_dim(n: int) -> int:
+    """FLUX expects dimensions divisible by 8."""
+    return max(64, min(2048, (n // 8) * 8))
+
+
+def _save_upload_bytes(data: bytes, job_id: str) -> Path:
+    dest = UPLOADS_DIR / f"{job_id}_source.png"
+    image = Image.open(io.BytesIO(data)).convert("RGB")
+    image.save(str(dest), format="PNG")
+    return dest
+
+
+def _cleanup_upload(path: Path | None):
+    if path and path.exists():
+        try:
+            path.unlink()
+        except OSError:
+            pass
+
+
 def _publish_download_progress(model_key: str):
     """Recompute percent and on-disk size fields on the in-memory download status."""
     st = _download_status.get(model_key)
@@ -338,7 +416,7 @@ jobs: dict[str, dict] = {}
 _jobs_lock = threading.Lock()
 
 # Serial generation queue — only one image runs at a time; others wait in FIFO order.
-_pending_generation: deque[tuple[str, "GenerateRequest"]] = deque()
+_pending_generation: deque[tuple[str, str, object]] = deque()
 _current_job_id: Optional[str] = None
 _gen_queue_lock = threading.Lock()
 _gen_queue_cond = threading.Condition(_gen_queue_lock)
@@ -393,10 +471,15 @@ def _generation_worker():
         with _gen_queue_cond:
             while not _pending_generation:
                 _gen_queue_cond.wait()
-            job_id, req = _pending_generation.popleft()
+            job_id, kind, req = _pending_generation.popleft()
             _current_job_id = job_id
         try:
-            run_generation(job_id, req)
+            if kind == "generate":
+                run_generation(job_id, req)
+            elif kind == "edit":
+                run_edit(job_id, req)
+            else:
+                raise ValueError(f"Unknown job kind: {kind}")
         finally:
             with _gen_queue_lock:
                 _current_job_id = None
@@ -413,12 +496,12 @@ def _ensure_generation_worker():
         _gen_worker_started = True
 
 
-def _enqueue_generation(job_id: str, req: "GenerateRequest") -> int:
+def _enqueue_job(job_id: str, kind: str, req: object) -> int:
     """Add a job to the FIFO queue. Returns jobs_ahead (0 = next when queue drains)."""
     _ensure_generation_worker()
     with _gen_queue_cond:
         jobs_ahead = len(_pending_generation) + (1 if _current_job_id else 0)
-        _pending_generation.append((job_id, req))
+        _pending_generation.append((job_id, kind, req))
         _gen_queue_cond.notify()
     return jobs_ahead
 
@@ -443,7 +526,8 @@ All endpoints (except `/health`) require `Authorization: Bearer <token>`.
 1. **POST /models/schnell/download** — pull weights if not cached (one-time, runs in background)
 2. **GET  /models** — check cache status
 3. **POST /generate** — submit prompt; set `model` to `schnell` or `dev`
-4. **GET  /status/{job_id}** — poll until done
+4. **POST /edit** — upload image + prompt for img2img editing
+5. **GET  /status/{job_id}** — poll until done
 
 ### Folder management
 - **POST /folders** — create a folder (`unique_name=true` auto-appends `_2`, `_3` …)
@@ -663,14 +747,47 @@ class GenerateRequest(BaseModel):
     )
 
 
+@dataclass
+class EditJobParams:
+    prompt: str
+    source_path: Path
+    model: "ModelKey"
+    folder: Optional[str] = None
+    strength: float = DEFAULT_EDIT_STRENGTH
+    negative_prompt: Optional[str] = None
+    width: Optional[int] = None
+    height: Optional[int] = None
+    num_inference_steps: Optional[int] = None
+    guidance_scale: Optional[float] = None
+    seed: Optional[int] = None
+    callback_url: Optional[str] = None
+
+
+class EditJsonRequest(BaseModel):
+    prompt: str = Field(..., min_length=1, max_length=2000)
+    image_base64: str = Field(..., description="Base64-encoded source image (PNG/JPEG/WebP).")
+    negative_prompt: Optional[str] = None
+    model: ModelKey = ModelKey.schnell
+    folder: Optional[str] = None
+    strength: float = Field(DEFAULT_EDIT_STRENGTH, ge=0.0, le=1.0)
+    width: Optional[int] = Field(None, ge=64, le=2048)
+    height: Optional[int] = Field(None, ge=64, le=2048)
+    num_inference_steps: Optional[int] = Field(None, ge=1, le=100)
+    guidance_scale: Optional[float] = Field(None, ge=0.0, le=20.0)
+    seed: Optional[int] = Field(None, ge=0)
+    callback_url: Optional[str] = None
+
+
 class GenerateResponse(BaseModel):
     job_id:      str
     status:      str
+    job_type:    str = Field("generate", description="generate | edit")
     prompt:      str
     model:       str
     folder:      Optional[str]
     steps:       int
     cfg:         float
+    strength:    Optional[float] = Field(None, description="Img2img strength (edit jobs only)")
     queued_at:   str
     queue_ahead: int = Field(
         ...,
@@ -681,6 +798,7 @@ class GenerateResponse(BaseModel):
 class JobStatus(BaseModel):
     job_id:            str
     status:            str = Field(..., description="queued | running | done | failed")
+    job_type:          str = Field("generate", description="generate | edit")
     phase:             Optional[str] = Field(
         None,
         description="queued | loading_pipeline | generating | saving | done | failed",
@@ -707,6 +825,7 @@ class JobStatus(BaseModel):
     height:            int
     steps:             int
     cfg:               float
+    strength:          Optional[float] = Field(None, description="Img2img strength (edit jobs only)")
 
 
 class JobListResponse(BaseModel):
@@ -726,6 +845,7 @@ def _job_to_status(j: dict) -> JobStatus:
     return JobStatus(
         job_id=j["job_id"],
         status=j["status"],
+        job_type=j.get("job_type", "generate"),
         phase=j.get("phase"),
         progress_percent=j.get("progress_percent"),
         step_current=j.get("step_current"),
@@ -744,6 +864,7 @@ def _job_to_status(j: dict) -> JobStatus:
         height=j["height"],
         steps=j.get("steps", DEFAULT_STEPS),
         cfg=j.get("cfg", DEFAULT_CFG),
+        strength=j.get("strength"),
     )
 
 
@@ -920,6 +1041,214 @@ def run_generation(job_id: str, req: GenerateRequest):
         asyncio.run(fire_postback(req.callback_url, payload))
 
 
+def run_edit(job_id: str, req: EditJobParams):
+    _touch_job(
+        job_id,
+        status="running",
+        phase="loading_pipeline",
+        progress_percent=0.0,
+        step_current=None,
+        step_total=None,
+    )
+    model_key = req.model.value
+    info      = MODEL_REGISTRY[model_key]
+
+    steps = req.num_inference_steps if req.num_inference_steps is not None else info["default_steps"]
+    cfg   = req.guidance_scale      if req.guidance_scale      is not None else info["default_cfg"]
+    _touch_job(job_id, steps=steps, cfg=cfg, step_total=steps)
+
+    try:
+        pipe = get_img2img_pipeline(model_key, job_id=job_id)
+
+        init_image = Image.open(req.source_path).convert("RGB")
+        w = _round_dim(req.width or init_image.width)
+        h = _round_dim(req.height or init_image.height)
+        if init_image.size != (w, h):
+            init_image = init_image.resize((w, h), Image.LANCZOS)
+
+        seed_used = req.seed
+        if seed_used is None:
+            seed_used = int(torch.randint(0, 2**31, (1,)).item())
+        generator = torch.Generator("cuda").manual_seed(seed_used)
+
+        _touch_job(
+            job_id,
+            phase="generating",
+            progress_percent=15.0,
+            step_current=0,
+            step_total=steps,
+            width=w,
+            height=h,
+        )
+
+        def callback_on_step_end(pipe_obj, step_index, timestep, callback_kwargs):
+            pct = 15.0 + (80.0 * (step_index + 1) / max(steps, 1))
+            _touch_job(
+                job_id,
+                step_current=step_index + 1,
+                progress_percent=round(min(pct, 95.0), 1),
+            )
+            return callback_kwargs
+
+        kwargs = dict(
+            prompt=req.prompt,
+            image=init_image,
+            strength=req.strength,
+            width=w,
+            height=h,
+            num_inference_steps=steps,
+            guidance_scale=cfg,
+            generator=generator,
+            callback_on_step_end=callback_on_step_end,
+        )
+        if req.negative_prompt:
+            kwargs["negative_prompt"] = req.negative_prompt
+
+        result = pipe(**kwargs)
+        image  = result.images[0]
+
+        _touch_job(job_id, phase="saving", progress_percent=98.0)
+
+        if req.folder:
+            dest_dir = IMAGES_DIR / slugify(req.folder)
+            dest_dir.mkdir(parents=True, exist_ok=True)
+        else:
+            dest_dir = IMAGES_DIR
+
+        filename  = ts_filename("png")
+        dest_path = dest_dir / filename
+        image.save(str(dest_path))
+
+        folder_slug = slugify(req.folder) if req.folder else None
+        image_url   = (
+            f"/folders/{folder_slug}/images/{filename}"
+            if folder_slug else f"/images/{filename}"
+        )
+
+        _touch_job(
+            job_id,
+            status="done",
+            phase="done",
+            progress_percent=100.0,
+            image_path=str(dest_path),
+            image_url=image_url,
+            filename=filename,
+            folder=folder_slug,
+            seed_used=seed_used,
+            steps=steps,
+            cfg=cfg,
+            completed_at=datetime.utcnow().isoformat() + "Z",
+        )
+
+    except Exception as e:
+        _touch_job(
+            job_id,
+            status="failed",
+            phase="failed",
+            error=str(e),
+            completed_at=datetime.utcnow().isoformat() + "Z",
+        )
+        print(f"[FLUX] Edit job {job_id} failed: {e}")
+
+    finally:
+        _cleanup_upload(req.source_path)
+
+    if req.callback_url:
+        payload = PostbackPayload(
+            job_id=job_id,
+            status=jobs[job_id]["status"],
+            model=model_key,
+            folder=jobs[job_id].get("folder"),
+            filename=jobs[job_id].get("filename"),
+            image_url=jobs[job_id].get("image_url"),
+            seed_used=jobs[job_id].get("seed_used"),
+            prompt=req.prompt,
+            completed_at=jobs[job_id]["completed_at"],
+            error=jobs[job_id].get("error"),
+        ).model_dump()
+        asyncio.run(fire_postback(req.callback_url, payload))
+
+
+def _queue_edit_job(
+    *,
+    job_id: str,
+    source_path: Path,
+    prompt: str,
+    model: ModelKey,
+    folder: Optional[str],
+    strength: float,
+    negative_prompt: Optional[str],
+    width: Optional[int],
+    height: Optional[int],
+    num_inference_steps: Optional[int],
+    guidance_scale: Optional[float],
+    seed: Optional[int],
+    callback_url: Optional[str],
+) -> GenerateResponse:
+    key  = model.value
+    info = MODEL_REGISTRY[key]
+
+    if not is_model_cached(key) and _download_status.get(key, {}).get("status") == "downloading":
+        _cleanup_upload(source_path)
+        raise HTTPException(
+            status_code=409,
+            detail=f"Model '{key}' is still downloading. Poll GET /models and retry when cached=true.",
+        )
+
+    steps = num_inference_steps if num_inference_steps is not None else info["default_steps"]
+    cfg   = guidance_scale      if guidance_scale      is not None else info["default_cfg"]
+
+    now = datetime.utcnow().isoformat() + "Z"
+    resolved_folder = slugify(folder) if folder else None
+
+    jobs[job_id] = {
+        "job_id":           job_id,
+        "job_type":         "edit",
+        "status":           "queued",
+        "phase":            "queued",
+        "progress_percent": 0.0,
+        "model":            key,
+        "prompt":           prompt,
+        "folder":           resolved_folder,
+        "created_at":       now,
+        "width":            width or DEFAULT_WIDTH,
+        "height":           height or DEFAULT_HEIGHT,
+        "steps":            steps,
+        "cfg":              cfg,
+        "strength":         strength,
+    }
+
+    edit_req = EditJobParams(
+        prompt=prompt,
+        source_path=source_path,
+        model=model,
+        folder=folder,
+        strength=strength,
+        negative_prompt=negative_prompt,
+        width=width,
+        height=height,
+        num_inference_steps=num_inference_steps,
+        guidance_scale=guidance_scale,
+        seed=seed,
+        callback_url=callback_url,
+    )
+
+    jobs_ahead = _enqueue_job(job_id, "edit", edit_req)
+    return GenerateResponse(
+        job_id=job_id,
+        status="queued",
+        job_type="edit",
+        prompt=prompt,
+        model=key,
+        folder=resolved_folder,
+        steps=steps,
+        cfg=cfg,
+        strength=strength,
+        queued_at=now,
+        queue_ahead=jobs_ahead,
+    )
+
+
 # ══════════════════════════════════════════════════════════════════════════════
 # MODEL ENDPOINTS
 # ══════════════════════════════════════════════════════════════════════════════
@@ -961,7 +1290,7 @@ async def list_models(_token: str = Depends(verify_token)):
             description=info["description"],
             gated=info["gated"],
             cached=is_model_cached(key),
-            loaded=key in _pipes,
+            loaded=key in _pipes or key in _img2img_pipes,
             default_steps=info["default_steps"],
             default_cfg=info["default_cfg"],
             download_status=dl["status"] if dl else None,
@@ -1097,6 +1426,7 @@ async def generate_image(
 
     jobs[job_id] = {
         "job_id":           job_id,
+        "job_type":         "generate",
         "status":           "queued",
         "phase":            "queued",
         "progress_percent": 0.0,
@@ -1110,10 +1440,11 @@ async def generate_image(
         "cfg":              cfg,
     }
 
-    jobs_ahead = _enqueue_generation(job_id, req)
+    jobs_ahead = _enqueue_job(job_id, "generate", req)
     return GenerateResponse(
         job_id=job_id,
         status="queued",
+        job_type="generate",
         prompt=req.prompt,
         model=key,
         folder=resolved_folder,
@@ -1121,6 +1452,112 @@ async def generate_image(
         cfg=cfg,
         queued_at=now,
         queue_ahead=jobs_ahead,
+    )
+
+
+@app.post(
+    "/edit",
+    response_model=GenerateResponse,
+    status_code=202,
+    summary="Submit an image edit (img2img) job",
+    tags=["Generation"],
+)
+async def edit_image(
+    image: UploadFile = File(..., description="Source image to edit (PNG, JPEG, WebP)."),
+    prompt: str = Form(..., min_length=1, max_length=2000),
+    model: ModelKey = Form(ModelKey.schnell),
+    folder: Optional[str] = Form(None),
+    strength: float = Form(DEFAULT_EDIT_STRENGTH, ge=0.0, le=1.0),
+    negative_prompt: Optional[str] = Form(None),
+    width: Optional[int] = Form(None, ge=64, le=2048),
+    height: Optional[int] = Form(None, ge=64, le=2048),
+    num_inference_steps: Optional[int] = Form(None, ge=1, le=100),
+    guidance_scale: Optional[float] = Form(None, ge=0.0, le=20.0),
+    seed: Optional[int] = Form(None, ge=0),
+    callback_url: Optional[str] = Form(None),
+    _token: str = Depends(verify_token),
+):
+    """
+    Upload a source image and queue an img2img edit job.
+
+    Uses **FluxImg2ImgPipeline** with the same models as `/generate`.
+    `strength` controls how much the output diverges from the input (0.0–1.0;
+    default 0.85). Poll **GET /status/{job_id}** for progress and result.
+    """
+    if not image.content_type or not image.content_type.startswith("image/"):
+        raise HTTPException(status_code=400, detail="Uploaded file must be an image.")
+
+    job_id = str(uuid.uuid4())
+    try:
+        data = await image.read()
+        if not data:
+            raise HTTPException(status_code=400, detail="Empty image upload.")
+        source_path = _save_upload_bytes(data, job_id)
+    except HTTPException:
+        raise
+    except Exception as e:
+        raise HTTPException(status_code=400, detail=f"Invalid image: {e}") from e
+
+    return _queue_edit_job(
+        job_id=job_id,
+        source_path=source_path,
+        prompt=prompt.strip(),
+        model=model,
+        folder=folder,
+        strength=strength,
+        negative_prompt=negative_prompt,
+        width=width,
+        height=height,
+        num_inference_steps=num_inference_steps,
+        guidance_scale=guidance_scale,
+        seed=seed,
+        callback_url=callback_url,
+    )
+
+
+@app.post(
+    "/edit/json",
+    response_model=GenerateResponse,
+    status_code=202,
+    summary="Submit an image edit job (JSON + base64 image)",
+    tags=["Generation"],
+)
+async def edit_image_json(
+    req: EditJsonRequest,
+    _token: str = Depends(verify_token),
+):
+    """
+    Same as **POST /edit** but accepts a JSON body with `image_base64` instead
+    of multipart upload. Useful for programmatic clients and n8n workflows.
+    """
+    job_id = str(uuid.uuid4())
+    try:
+        raw = req.image_base64
+        if raw.startswith("data:"):
+            raw = raw.split(",", 1)[1]
+        data = base64.b64decode(raw)
+        if not data:
+            raise HTTPException(status_code=400, detail="Empty image_base64.")
+        source_path = _save_upload_bytes(data, job_id)
+    except HTTPException:
+        raise
+    except Exception as e:
+        raise HTTPException(status_code=400, detail=f"Invalid image_base64: {e}") from e
+
+    return _queue_edit_job(
+        job_id=job_id,
+        source_path=source_path,
+        prompt=req.prompt.strip(),
+        model=req.model,
+        folder=req.folder,
+        strength=req.strength,
+        negative_prompt=req.negative_prompt,
+        width=req.width,
+        height=req.height,
+        num_inference_steps=req.num_inference_steps,
+        guidance_scale=req.guidance_scale,
+        seed=req.seed,
+        callback_url=req.callback_url,
     )
 
 
@@ -1303,7 +1740,7 @@ async def health():
         "status":          "ok",
         "default_model":   DEFAULT_MODEL_KEY,
         "models_cached":   {k: is_model_cached(k) for k in MODEL_REGISTRY},
-        "models_loaded":   list(_pipes.keys()),
+        "models_loaded":   list(set(_pipes.keys()) | set(_img2img_pipes.keys())),
         "cuda_available":  gpu["cuda_available"],
         "gpu":             gpu.get("device"),
         "gpu_arch":        gpu.get("arch"),

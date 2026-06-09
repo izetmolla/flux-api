@@ -9,6 +9,7 @@ data/images/
 data/models/
 data/loras/
 data/logs/
+data/uploads/
 
 # Keep the data folder structure but not the contents
 !data/

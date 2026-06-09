@@ -23,6 +23,16 @@ Send `/help` in chat for the live command list.
 | `/create folder dev "prompt"` | Generate with FLUX dev model |
 | `/status job_id` | Poll a generation job |
 
+### Edit (img2img)
+
+| Command / action | Description |
+|------------------|-------------|
+| Send a **photo** | Bot saves first photo, asks for edit prompt |
+| Plain text reply | Runs img2img edit, sends result to chat |
+| `/edit_cancel` | Discard pending photo |
+
+If you send multiple photos while one is pending, only the first is kept; extras are ignored.
+
 ### Models
 
 | Command | Description |
