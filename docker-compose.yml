@@ -1,0 +1,134 @@
+# ═══════════════════════════════════════════════════════════════════════════════
+# FLUX.1 Image Generation API — Docker Compose
+# ───────────────────────────────────────────────────────────────────────────────
+#
+# HOST DIRECTORY STRUCTURE (auto-created on first `docker compose up`):
+#
+#   flux-api/
+#   ├── data/
+#   │   ├── images/          ← generated PNGs, organised in subfolders
+#   │   │   └── <folder>/    ← one subdirectory per "folder" param in /generate
+#   │   ├── models/          ← HuggingFace weights cache (~20 GB Schnell / ~24 GB Dev)
+#   │   ├── loras/           ← drop .safetensors LoRA files here (read-only in container)
+#   │   └── logs/            ← uvicorn access + error logs
+#   ├── app/
+#   │   └── main.py
+#   ├── Dockerfile
+#   ├── docker-compose.yml   ← this file
+#   ├── requirements.txt
+#   └── .env                 ← copy from .env.example and fill in
+#
+# QUICK START:
+#   cp .env.example .env
+#   # edit .env — set BEARER_TOKEN, HF_TOKEN, HOST_UID, HOST_GID
+#   docker compose up --build -d
+#   open http://localhost:8000/docs
+#
+# CLI (inside container or via docker exec):
+#   docker exec -it flux-api /app/run.sh models list
+#   docker exec -it flux-api /app/run.sh models install schnell
+#   docker exec -it flux-api /app/run.sh generate -p "a red apple" -f tests -o /data/images/tests/apple.png
+#
+# From the host (wrapper):
+#   ./run.sh --docker models list
+#   ./run.sh --docker models install schnell
+#
+# ═══════════════════════════════════════════════════════════════════════════════
+
+services:
+
+  flux-api:
+    build:
+      context: .
+      dockerfile: Dockerfile
+      args:
+        # Match your host user so bind-mounted files are owned by you, not root.
+        # Run:  echo "HOST_UID=$(id -u)" && echo "HOST_GID=$(id -g)"
+        UID: ${HOST_UID:-1000}
+        GID: ${HOST_GID:-1000}
+    container_name: flux-api
+    image: flux-api:latest
+
+    # ── GPU ───────────────────────────────────────────────────────────────────
+    # Use nvidia runtime (not deploy.devices — Swarm-only and broken here).
+    # --gpus all fails on this host with "AMD CDI spec not found".
+    runtime: nvidia
+    devices:
+      - nvidia.com/gpu=all
+
+    # ── Environment ───────────────────────────────────────────────────────────
+    environment:
+      # NVIDIA runtime
+      NVIDIA_VISIBLE_DEVICES:     all
+      NVIDIA_DRIVER_CAPABILITIES: compute,utility
+
+      # API auth
+      BEARER_TOKEN: ${BEARER_TOKEN:-change-me-secret}
+      FLUX_IN_DOCKER: "1"
+      HOST_UID: ${HOST_UID:-1000}
+      HOST_GID: ${HOST_GID:-1000}
+
+      # HuggingFace — all three vars point to the same /data/models volume
+      # so weights are never re-downloaded after a container rebuild.
+      HUGGING_FACE_HUB_TOKEN: ${HF_TOKEN:-}
+      HF_HOME:                /data/models
+      HF_HUB_CACHE:           /data/models
+      TRANSFORMERS_CACHE:     /data/models
+
+      # Default model  (schnell = fastest, Apache 2.0)
+      #                (dev     = best quality, non-commercial)
+      DEFAULT_MODEL: ${DEFAULT_MODEL:-schnell}
+
+      # LoRA — HF repo ID or /data/loras/<file>.safetensors
+      LORA_PATH:  ${LORA_PATH:-}
+      LORA_SCALE: ${LORA_SCALE:-0.85}
+
+      # Generation fallback defaults
+      # (each model also has its own built-ins: schnell=4/0.0, dev=20/3.5)
+      DEFAULT_STEPS:  ${DEFAULT_STEPS:-4}
+      DEFAULT_CFG:    ${DEFAULT_CFG:-0.0}
+      DEFAULT_WIDTH:  ${DEFAULT_WIDTH:-512}
+      DEFAULT_HEIGHT: ${DEFAULT_HEIGHT:-512}
+
+      # Storage — must match volume mounts below
+      IMAGES_DIR: /data/images
+
+    # ── Volume mounts ─────────────────────────────────────────────────────────
+    #
+    #  HOST PATH          → CONTAINER PATH    NOTES
+    #  ─────────────────────────────────────────────────────────────────────────
+    #  ./data/images      → /data/images      Generated output images
+    #  ./data/models      → /data/models      HF model weights (survives rebuilds)
+    #  ./data/loras       → /data/loras  :ro  LoRA files (read-only in container)
+    #  ./data/logs        → /data/logs        Uvicorn access + error logs
+    #  ./app              → /app/app     :ro  Source code (dev hot-reload friendly)
+    #
+    volumes:
+      - ./data/images:/data/images
+      - ./data/models:/data/models
+      - ./data/loras:/data/loras:ro
+      - ./data/logs:/data/logs
+      # Uncomment the line below for live code reloading during development:
+      # - ./app:/app/app:ro
+
+    # ── Ports ─────────────────────────────────────────────────────────────────
+    ports:
+      - "${API_PORT:-8000}:8000"
+
+    # ── Healthcheck ───────────────────────────────────────────────────────────
+    healthcheck:
+      test: ["CMD", "curl", "-f", "http://localhost:8000/health"]
+      interval: 30s
+      timeout: 10s
+      retries: 5
+      start_period: 90s     # first boot loads CUDA + model; give it time
+
+    # ── Restart ───────────────────────────────────────────────────────────────
+    restart: unless-stopped
+
+    # ── Logging ───────────────────────────────────────────────────────────────
+    logging:
+      driver: json-file
+      options:
+        max-size: "50m"
+        max-file: "5"

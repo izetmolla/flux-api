@@ -1,0 +1,57 @@
+{
+  "name": "FLUX API — Generate from Prompt Link",
+  "nodes": [
+    {
+      "id": "d1b2c3d4-0001-4000-8000-000000000001",
+      "name": "Prompt Link Webhook",
+      "type": "n8n-nodes-base.webhook",
+      "typeVersion": 2.1,
+      "position": [0, 0],
+      "parameters": {
+        "httpMethod": "GET",
+        "path": "flux/prompt",
+        "responseMode": "responseNode",
+        "options": {}
+      },
+      "onError": "continueRegularOutput",
+      "webhookId": "flux-prompt-link"
+    },
+    {
+      "id": "d1b2c3d4-0002-4000-8000-000000000002",
+      "name": "Generate from Query",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [300, 0],
+      "parameters": {
+        "language": "javaScript",
+        "mode": "runOnceForAllItems",
+        "jsCode": "const baseUrl = 'http://192.168.80.248:8000'.replace(/\\/$/, '');\nconst token = 'change-me-secret';\nconst pollMs = 3000;\nconst maxAttempts = 120;\n\nconst input = $input.first().json;\nconst q = input.query ?? {};\n\nconst prompt = q.prompt;\nif (!prompt) {\n  throw new Error('Missing query parameter: prompt');\n}\n\nconst payload = {\n  prompt,\n  model: q.model ?? 'schnell',\n  folder: q.folder ?? 'prompt-links',\n  width: q.width ? Number(q.width) : 1024,\n  height: q.height ? Number(q.height) : 1024,\n};\n\nif (q.negative_prompt) payload.negative_prompt = q.negative_prompt;\nif (q.seed) payload.seed = Number(q.seed);\nif (q.num_inference_steps) payload.num_inference_steps = Number(q.num_inference_steps);\nif (q.guidance_scale) payload.guidance_scale = Number(q.guidance_scale);\n\nconst headers = { Authorization: `Bearer ${token}` };\n\nconst queued = await $helpers.httpRequest({\n  method: 'POST',\n  url: `${baseUrl}/generate`,\n  headers,\n  body: payload,\n  json: true,\n});\n\nlet status = queued;\n\nfor (let i = 0; i < maxAttempts; i++) {\n  if (status.status === 'done' || status.status === 'failed') break;\n  await new Promise((resolve) => setTimeout(resolve, pollMs));\n  status = await $helpers.httpRequest({\n    method: 'GET',\n    url: `${baseUrl}/status/${queued.job_id}`,\n    headers,\n    json: true,\n  });\n}\n\nif (status.status === 'failed') {\n  throw new Error(status.error || 'Image generation failed');\n}\nif (status.status !== 'done') {\n  throw new Error(`Timed out waiting for job ${queued.job_id}`);\n}\n\nconst imageUrl = status.image_url ? `${baseUrl}${status.image_url}` : null;\n\nreturn [{\n  json: {\n    ...status,\n    flux_api_url: baseUrl,\n    image_download_url: imageUrl,\n    redirect_url: imageUrl,\n  },\n}];"
+      }
+    },
+    {
+      "id": "d1b2c3d4-0003-4000-8000-000000000003",
+      "name": "Redirect to Image",
+      "type": "n8n-nodes-base.respondToWebhook",
+      "typeVersion": 1.5,
+      "position": [600, 0],
+      "parameters": {
+        "respondWith": "redirect",
+        "redirectURL": "={{ $json.redirect_url }}",
+        "options": {
+          "responseCode": 302
+        }
+      }
+    }
+  ],
+  "connections": {
+    "Prompt Link Webhook": {
+      "main": [[{"node": "Generate from Query", "type": "main", "index": 0}]]
+    },
+    "Generate from Query": {
+      "main": [[{"node": "Redirect to Image", "type": "main", "index": 0}]]
+    }
+  },
+  "settings": {
+    "executionOrder": "v1"
+  }
+}

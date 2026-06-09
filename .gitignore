@@ -1,0 +1,70 @@
+# ── Environment & secrets ──────────────────────────────────────────────────────
+.env
+*.key
+*.pem
+*.crt
+
+# ── Data directories (never commit generated images or model weights) ──────────
+data/images/
+data/models/
+data/loras/
+data/logs/
+
+# Keep the data folder structure but not the contents
+!data/
+!data/.gitkeep
+!data/images/.gitkeep
+!data/models/.gitkeep
+!data/loras/.gitkeep
+!data/logs/.gitkeep
+
+# ── Python ────────────────────────────────────────────────────────────────────
+__pycache__/
+*.py[cod]
+*$py.class
+*.so
+*.egg
+*.egg-info/
+dist/
+build/
+.eggs/
+.Python
+pip-wheel-metadata/
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+htmlcov/
+.coverage
+coverage.xml
+
+# ── Virtual environments ───────────────────────────────────────────────────────
+venv/
+.venv/
+env/
+.env/
+
+# ── OS / editor ───────────────────────────────────────────────────────────────
+.DS_Store
+.DS_Store?
+._*
+.Spotlight-V100
+.Trashes
+Thumbs.db
+desktop.ini
+*.swp
+*.swo
+*~
+.idea/
+.vscode/
+*.iml
+
+# ── Docker ────────────────────────────────────────────────────────────────────
+# Don't ignore docker-compose.override.yml if you create one locally
+docker-compose.override.yml
+
+# ── Misc ──────────────────────────────────────────────────────────────────────
+*.log
+*.tmp
+*.bak
+*.orig
+*.zip

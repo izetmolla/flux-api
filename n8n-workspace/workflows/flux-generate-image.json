@@ -1,0 +1,54 @@
+{
+  "name": "FLUX API — Generate Image",
+  "nodes": [
+    {
+      "id": "a1b2c3d4-0001-4000-8000-000000000001",
+      "name": "Webhook",
+      "type": "n8n-nodes-base.webhook",
+      "typeVersion": 2.1,
+      "position": [0, 0],
+      "parameters": {
+        "httpMethod": "POST",
+        "path": "flux/generate",
+        "responseMode": "responseNode",
+        "options": {}
+      },
+      "onError": "continueRegularOutput",
+      "webhookId": "flux-generate-image"
+    },
+    {
+      "id": "a1b2c3d4-0002-4000-8000-000000000002",
+      "name": "Generate and Poll",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [280, 0],
+      "parameters": {
+        "language": "javaScript",
+        "mode": "runOnceForAllItems",
+        "jsCode": "const baseUrl = 'http://192.168.80.248:8000'.replace(/\\/$/, '');\nconst token = 'change-me-secret';\nconst pollMs = 3000;\nconst maxAttempts = 120;\n\nconst input = $input.first().json;\nconst body = input.body ?? input;\n\nconst prompt = body.prompt;\nif (!prompt) {\n  throw new Error('Missing required field: prompt');\n}\n\nconst payload = {\n  prompt,\n  model: body.model ?? 'schnell',\n  folder: body.folder,\n  width: body.width ?? 1024,\n  height: body.height ?? 1024,\n  negative_prompt: body.negative_prompt,\n  num_inference_steps: body.num_inference_steps,\n  guidance_scale: body.guidance_scale,\n  seed: body.seed,\n};\n\nfor (const key of Object.keys(payload)) {\n  if (payload[key] === undefined) delete payload[key];\n}\n\nconst headers = { Authorization: `Bearer ${token}` };\n\nconst queued = await $helpers.httpRequest({\n  method: 'POST',\n  url: `${baseUrl}/generate`,\n  headers,\n  body: payload,\n  json: true,\n});\n\nlet status = queued;\n\nfor (let i = 0; i < maxAttempts; i++) {\n  if (status.status === 'done' || status.status === 'failed') break;\n  await new Promise((resolve) => setTimeout(resolve, pollMs));\n  status = await $helpers.httpRequest({\n    method: 'GET',\n    url: `${baseUrl}/status/${queued.job_id}`,\n    headers,\n    json: true,\n  });\n}\n\nif (status.status !== 'done' && status.status !== 'failed') {\n  throw new Error(`Timed out waiting for job ${queued.job_id}`);\n}\n\nreturn [{\n  json: {\n    ...status,\n    flux_api_url: baseUrl,\n    image_download_url: status.image_url ? `${baseUrl}${status.image_url}` : null,\n  },\n}];"
+      }
+    },
+    {
+      "id": "a1b2c3d4-0003-4000-8000-000000000003",
+      "name": "Respond to Webhook",
+      "type": "n8n-nodes-base.respondToWebhook",
+      "typeVersion": 1.5,
+      "position": [560, 0],
+      "parameters": {
+        "respondWith": "firstIncomingItem",
+        "options": {}
+      }
+    }
+  ],
+  "connections": {
+    "Webhook": {
+      "main": [[{"node": "Generate and Poll", "type": "main", "index": 0}]]
+    },
+    "Generate and Poll": {
+      "main": [[{"node": "Respond to Webhook", "type": "main", "index": 0}]]
+    }
+  },
+  "settings": {
+    "executionOrder": "v1"
+  }
+}

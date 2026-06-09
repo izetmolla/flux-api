@@ -1,0 +1,375 @@
+{
+  "name": "FLUX API — Telegram Bot",
+  "nodes": [
+    {
+      "id": "e1b2c3d4-0001-4000-8000-000000000001",
+      "name": "Telegram Trigger",
+      "type": "n8n-nodes-base.telegramTrigger",
+      "typeVersion": 1.3,
+      "position": [
+        0,
+        0
+      ],
+      "parameters": {
+        "updates": [
+          "message"
+        ]
+      },
+      "credentials": {
+        "telegramApi": {
+          "id": "QvBMEbwPATFj3PSB",
+          "name": "Telegram account UET-SMG"
+        }
+      },
+      "webhookId": "52e88211-5fe1-49a7-ab1b-6aabab19f69a"
+    },
+    {
+      "id": "e1b2c3d4-0002-4000-8000-000000000002",
+      "name": "Route Command",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        260,
+        0
+      ],
+      "parameters": {
+        "mode": "runOnceForAllItems",
+        "jsCode": "const msg = $input.first().json.message;\nconst text = (msg.text || '').trim();\nconst chatId = msg.chat.id;\n\nfunction out(command, extra = {}) {\n  return [{ json: { chat_id: chatId, command, ...extra } }];\n}\n\nif (/^\\/help(?:@\\w+)?(?:\\s|$)/i.test(text)) return out('help');\nif (/^\\/health(?:@\\w+)?(?:\\s|$)/i.test(text)) return out('health');\nif (/^\\/models(?:@\\w+)?(?:\\s|$)/i.test(text)) return out('models');\nif (/^\\/available(?:@\\w+)?(?:\\s|$)/i.test(text)) return out('available');\n\nlet m;\nif ((m = text.match(/^\\/install(?:@\\w+)?\\s+(\\S+)/i))) return out('install', { model: m[1] });\nif ((m = text.match(/^\\/status(?:@\\w+)?\\s+(\\S+)/i))) return out('status', { job_id: m[1] });\nif (/^\\/folders(?:@\\w+)?(?:\\s|$)/i.test(text)) return out('folders');\nif ((m = text.match(/^\\/mkdir(?:@\\w+)?\\s+(\\S+)/i))) return out('mkdir', { folder: m[1] });\nif ((m = text.match(/^\\/images(?:@\\w+)?\\s+(\\S+)/i))) return out('images', { folder: m[1] });\nif ((m = text.match(/^\\/(?:show|get)(?:@\\w+)?\\s+(\\S+)\\s+(\\S+)/i))) {\n  return out('show', { folder: m[1], filename: m[2] });\n}\nif ((m = text.match(/^\\/zip(?:@\\w+)?\\s+(\\S+)/i))) return out('zip', { folder: m[1] });\nif ((m = text.match(/^\\/delete(?:@\\w+)?\\s+(\\S+)\\s+(\\S+)/i))) {\n  return out('delete', { folder: m[1], filename: m[2] });\n}\nif ((m = text.match(/^\\/delfolder(?:@\\w+)?\\s+(\\S+)/i))) return out('delfolder', { folder: m[1] });\n\nif ((m = text.match(/^\\/gn(?:@\\w+)?\\s+(.+)/i))) {\n  let prompt = m[1].trim();\n  if ((prompt.startsWith('\"') && prompt.endsWith('\"')) || (prompt.startsWith(\"'\") && prompt.endsWith(\"'\"))) {\n    prompt = prompt.slice(1, -1);\n  }\n  if (!prompt) {\n    return out('error', { text: 'Prompt required.\\n\\n/gn a cute cat on a windowsill\\n/gn \"your prompt here\"' });\n  }\n  return out('gn', { prompt });\n}\n\nif ((m = text.match(/^\\/create(?:@\\w+)?\\s+(\\S+)\\s+(.+)/i))) {\n  const folder = m[1];\n  let rest = m[2].trim();\n  let model = 'schnell';\n  if (/^(schnell|dev)\\s+/i.test(rest)) {\n    const parts = rest.match(/^(schnell|dev)\\s+(.+)/i);\n    model = parts[1].toLowerCase();\n    rest = parts[2].trim();\n  }\n  let prompt = rest;\n  if ((prompt.startsWith('\"') && prompt.endsWith('\"')) || (prompt.startsWith(\"'\") && prompt.endsWith(\"'\"))) {\n    prompt = prompt.slice(1, -1);\n  }\n  if (!prompt) return out('error', { text: 'Invalid /create — prompt is required.\\n\\n/create folder \"prompt\"\\n/create folder dev \"prompt\"' });\n  return out('create', { folder, model, prompt });\n}\n\nif (/^\\//.test(text)) return out('error', { text: 'Unknown command. Send /help for the full command list.' });\nreturn [];",
+        "language": "javaScript"
+      }
+    },
+    {
+      "id": "e1b2c3d4-0003-4000-8000-000000000003",
+      "name": "API Handler",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 1,
+      "position": [
+        520,
+        0
+      ],
+      "parameters": {
+        "mode": "runOnceForAllItems",
+        "jsCode": "const baseUrl = 'http://192.168.80.248:8000'.replace(/\\/$/, '');\nconst token = 'change-me-secret';\nconst n8nUrl = 'https://n8n-uet.izetmolla.com';\nconst headers = { Authorization: `Bearer ${token}` };\nconst pollMs = 3000;\nconst maxAttempts = 600;\n\nconst input = $input.first().json;\nconst { chat_id, command } = input;\n\nasync function httpRequest(opts) {\n  if (typeof $helpers !== 'undefined' && $helpers.httpRequest) {\n    return $helpers.httpRequest(opts);\n  }\n  if (this && this.helpers && this.helpers.httpRequest) {\n    return this.helpers.httpRequest(opts);\n  }\n  throw new Error(\n    'HTTP helpers unavailable in n8n Code node. Enable n8n task runners or set NODE_FUNCTION_ALLOW_BUILTIN=* on the n8n server and restart.'\n  );\n}\n\nfunction ok(reply_type, fields) {\n  return [{ json: { chat_id, status: 'ok', reply_type, ...fields } }];\n}\nfunction err(text) {\n  return [{ json: { chat_id, status: 'error', reply_type: 'text', text } }];\n}\nfunction formatBytes(n) {\n  if (n == null) return '?';\n  if (n >= 1024 * 1024) return `${(n / 1024 / 1024).toFixed(1)} MB`;\n  if (n >= 1024) return `${(n / 1024).toFixed(1)} KB`;\n  return `${n} B`;\n}\n\nasync function api(method, path, body) {\n  const opts = { method, url: `${baseUrl}${path}`, headers, json: true };\n  if (body !== undefined) opts.body = body;\n  return httpRequest(opts);\n}\n\nasync function pollJob(jobId) {\n  let status = await api('GET', `/status/${jobId}`);\n  for (let i = 0; i < maxAttempts; i++) {\n    if (status.status === 'done' || status.status === 'failed') break;\n    await new Promise((r) => setTimeout(r, pollMs));\n    status = await api('GET', `/status/${jobId}`);\n  }\n  return status;\n}\n\nfunction helpText() {\n  return `FLUX Image Bot — Commands\n\nGENERATION\n/gn prompt — generate to folder public & send photo\n/create folder \"prompt\"\n/create folder dev \"prompt\"\n/status job_id\n\nMODELS\n/models — cache & download status\n/available — model names\n/install schnell — download weights\n\nFOLDERS\n/folders — list folders\n/mkdir name — create folder\n/images folder — list images\n/show folder file — send image\n/get folder file — same as /show\n/zip folder — send folder ZIP\n/delete folder file — delete image\n/delfolder folder — delete folder\n\nSYSTEM\n/health — API status\n/help — this message\n\nExamples:\n/gn a cute cat on a windowsill\n/create fox-sketches \"sketch of a fox\"\n/install schnell\n/images fox-sketches\n/show fox-sketches 20250609_120000_123456.png\n\nAPI: ${baseUrl}/docs`;\n}\n\ntry {\n  switch (command) {\n    case 'help':\n      return ok('text', { text: helpText() });\n\n    case 'health': {\n      const h = await httpRequest({ method: 'GET', url: `${baseUrl}/health`, json: true });\n      const lines = [\n        `Status: ${h.status}`,\n        `CUDA: ${h.cuda_available}`,\n        `GPU: ${h.gpu || 'n/a'}`,\n        `Loaded models: ${(h.models_loaded || []).join(', ') || 'none'}`,\n        `Cached: ${Object.entries(h.models_cached || {}).map(([k,v]) => `${k}=${v}`).join(', ')}`,\n        `Folders: ${h.folder_count ?? '?'}`,\n        `Jobs in memory: ${h.jobs_in_memory ?? '?'}`,\n        `Default model: ${h.default_model}`,\n      ];\n      return ok('text', { text: lines.join('\\\\n') });\n    }\n\n    case 'models': {\n      const models = await api('GET', '/models');\n      const lines = models.map((m) => {\n        const flags = [m.cached ? 'cached' : 'not cached', m.loaded ? 'loaded' : 'not loaded'];\n        if (m.download_status) flags.push(`download: ${m.download_status}`);\n        return `• ${m.key} — ${flags.join(', ')}\\\\n  ${m.description}`;\n      });\n      return ok('text', { text: `Models (${models.length}):\\\\n\\\\n${lines.join('\\\\n\\\\n')}` });\n    }\n\n    case 'available': {\n      const data = await api('GET', '/models/available');\n      return ok('text', { text: `Available models:\\\\n${data.models.map((m) => `• ${m}`).join('\\\\n')}\\\\n\\\\nUse /install <name> to download.` });\n    }\n\n    case 'install': {\n      const model = (input.model || 'schnell').toLowerCase();\n      const res = await api('POST', `/models/${model}/download`);\n      if (res.status === 'already_cached') {\n        return ok('text', { text: res.message || `Model ${model} is already cached.` });\n      }\n      let last = null;\n      const downloadPolls = 2400;\n      for (let i = 0; i < downloadPolls; i++) {\n        last = await api('GET', `/models/${model}/download/status`);\n        if (last.status === 'cached' || last.status === 'done' || last.status === 'failed') break;\n        await new Promise((r) => setTimeout(r, pollMs));\n      }\n      const p = last || {};\n      const lines = [\n        `Model: ${model}`,\n        `Status: ${p.status || res.status}`,\n        p.bytes_downloaded_mb != null && p.bytes_downloaded_mb > 0 ? `Downloaded: ${p.bytes_downloaded_mb} MB` : null,\n        p.files_total != null ? `Files: ${p.files_completed || 0}/${p.files_total} (${p.percent_files ?? '?'}%)` : null,\n        p.current_file ? `File: ${p.current_file}` : null,\n        p.error ? `Error: ${p.error}` : null,\n        (p.status === 'done' || p.status === 'cached') ? '\\\\nReady — use /create to generate.' : '\\\\nStill downloading? Check /models',\n      ].filter(Boolean);\n      return ok('text', { text: lines.join('\\\\n') });\n    }\n\n    case 'status': {\n      const job = await api('GET', `/status/${input.job_id}`);\n      const lines = [\n        `Job: ${job.job_id}`,\n        `Status: ${job.status}`,\n        `Model: ${job.model}`,\n        `Prompt: ${job.prompt}`,\n      ];\n      if (job.folder) lines.push(`Folder: ${job.folder}`);\n      if (job.filename) lines.push(`File: ${job.filename}`);\n      if (job.error) lines.push(`Error: ${job.error}`);\n      if (job.status === 'done' && job.folder && job.filename) {\n        lines.push(`\\\\nUse: /show ${job.folder} ${job.filename}`);\n      }\n      return ok('text', { text: lines.join('\\\\n') });\n    }\n\n    case 'folders': {\n      const folders = await api('GET', '/folders');\n      if (!folders.length) return ok('text', { text: 'No folders yet. Use /mkdir name or /create folder \"prompt\".' });\n      const lines = folders.map((f) => `• ${f.name} — ${f.image_count} image(s), ${(f.size_bytes / 1024).toFixed(1)} KB`);\n      return ok('text', { text: `Folders (${folders.length}):\\\\n\\\\n${lines.join('\\\\n')}` });\n    }\n\n    case 'mkdir': {\n      const res = await api('POST', '/folders', { name: input.folder, unique_name: true });\n      return ok('text', { text: res.created ? `Created folder: ${res.name}` : `Folder already exists: ${res.name}` });\n    }\n\n    case 'images': {\n      const images = await api('GET', `/folders/${input.folder}/images`);\n      if (!images.length) return ok('text', { text: `Folder \"${input.folder}\" has no images.` });\n      const lines = images.map((img) => `• ${img.filename} (${(img.size_bytes / 1024).toFixed(1)} KB)`);\n      const tail = images.length > 15 ? `\\\\n...and ${images.length - 15} more` : '';\n      return ok('text', { text: `Images in \"${input.folder}\" (${images.length}):\\\\n\\\\n${lines.slice(0, 15).join('\\\\n')}${tail}\\\\n\\\\n/show ${input.folder} <filename>` });\n    }\n\n    case 'show': {\n      const url = `${baseUrl}/folders/${input.folder}/images/${input.filename}`;\n      return ok('photo', {\n        image_download_url: url,\n        caption: `${input.folder}/${input.filename}`,\n      });\n    }\n\n    case 'zip': {\n      const url = `${baseUrl}/folders/${input.folder}/download`;\n      return ok('document', {\n        document_download_url: url,\n        document_filename: `${input.folder}.zip`,\n        caption: `ZIP: ${input.folder}`,\n      });\n    }\n\n    case 'delete': {\n      await httpRequest({\n        method: 'DELETE',\n        url: `${baseUrl}/folders/${input.folder}/images/${input.filename}`,\n        headers,\n      });\n      return ok('text', { text: `Deleted ${input.folder}/${input.filename}` });\n    }\n\n    case 'delfolder': {\n      await httpRequest({\n        method: 'DELETE',\n        url: `${baseUrl}/folders/${input.folder}`,\n        headers,\n      });\n      return ok('text', { text: `Deleted folder: ${input.folder}` });\n    }\n\n    case 'gn': {\n      const prompt = input.prompt;\n      const folder = 'public';\n      const queued = await api('POST', '/generate', {\n        prompt, model: 'schnell', folder, width: 1024, height: 1024,\n      });\n      const status = await pollJob(queued.job_id);\n      if (status.status === 'failed') {\n        return err(`Generation failed.\\\\n\\\\n${status.error || 'Unknown error'}`);\n      }\n      if (status.status !== 'done') {\n        return err(`Timed out waiting for job ${queued.job_id}. Try /status ${queued.job_id}`);\n      }\n      const imageUrl = status.image_url ? `${baseUrl}${status.image_url}` : null;\n      if (!imageUrl) return err('Generation finished but no image URL returned.');\n      return ok('photo', {\n        image_download_url: imageUrl,\n        caption: prompt,\n      });\n    }\n\n    case 'create': {\n      const { folder, prompt, model } = input;\n      const queued = await api('POST', '/generate', {\n        prompt, model, folder, width: 1024, height: 1024,\n      });\n      const status = await pollJob(queued.job_id);\n      if (status.status === 'failed') {\n        return err(`Generation failed.\\\\n\\\\n${status.error || 'Unknown error'}`);\n      }\n      if (status.status !== 'done') {\n        return err(`Timed out waiting for job ${queued.job_id}. Try /status ${queued.job_id}`);\n      }\n      const imageUrl = status.image_url ? `${baseUrl}${status.image_url}` : null;\n      if (!imageUrl) return err('Generation finished but no image URL returned.');\n      return ok('photo', {\n        image_download_url: imageUrl,\n        caption: `${folder}: ${prompt}`,\n      });\n    }\n\n    case 'error':\n      return err(input.text || 'Invalid command.');\n\n    default:\n      return err(`Unhandled command: ${command}`);\n  }\n} catch (error) {\n  return err(error.message || String(error));\n}"
+      }
+    },
+    {
+      "id": "e1b2c3d4-0004-4000-8000-000000000004",
+      "name": "Reply Router",
+      "type": "n8n-nodes-base.switch",
+      "typeVersion": 3.2,
+      "position": [
+        780,
+        0
+      ],
+      "parameters": {
+        "rules": {
+          "values": [
+            {
+              "conditions": {
+                "options": {
+                  "version": 2,
+                  "leftValue": "",
+                  "caseSensitive": true,
+                  "typeValidation": "strict"
+                },
+                "conditions": [
+                  {
+                    "id": "r-text",
+                    "leftValue": "={{ $json.reply_type }}",
+                    "rightValue": "text",
+                    "operator": {
+                      "type": "string",
+                      "operation": "equals"
+                    }
+                  }
+                ],
+                "combinator": "and"
+              },
+              "renameOutput": true,
+              "outputKey": "text"
+            },
+            {
+              "conditions": {
+                "options": {
+                  "version": 2,
+                  "leftValue": "",
+                  "caseSensitive": true,
+                  "typeValidation": "strict"
+                },
+                "conditions": [
+                  {
+                    "id": "r-photo",
+                    "leftValue": "={{ $json.reply_type }}",
+                    "rightValue": "photo",
+                    "operator": {
+                      "type": "string",
+                      "operation": "equals"
+                    }
+                  }
+                ],
+                "combinator": "and"
+              },
+              "renameOutput": true,
+              "outputKey": "photo"
+            },
+            {
+              "conditions": {
+                "options": {
+                  "version": 2,
+                  "leftValue": "",
+                  "caseSensitive": true,
+                  "typeValidation": "strict"
+                },
+                "conditions": [
+                  {
+                    "id": "r-document",
+                    "leftValue": "={{ $json.reply_type }}",
+                    "rightValue": "document",
+                    "operator": {
+                      "type": "string",
+                      "operation": "equals"
+                    }
+                  }
+                ],
+                "combinator": "and"
+              },
+              "renameOutput": true,
+              "outputKey": "document"
+            }
+          ]
+        },
+        "options": {}
+      }
+    },
+    {
+      "id": "e1b2c3d4-0005-4000-8000-000000000005",
+      "name": "Send Text",
+      "type": "n8n-nodes-base.telegram",
+      "typeVersion": 1.2,
+      "position": [
+        1040,
+        -120
+      ],
+      "parameters": {
+        "resource": "message",
+        "operation": "sendMessage",
+        "chatId": "={{ $json.chat_id }}",
+        "text": "={{ $json.text }}",
+        "additionalFields": {}
+      },
+      "credentials": {
+        "telegramApi": {
+          "id": "QvBMEbwPATFj3PSB",
+          "name": "Telegram account UET-SMG"
+        }
+      }
+    },
+    {
+      "id": "e1b2c3d4-0006-4000-8000-000000000006",
+      "name": "Download Photo",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.4,
+      "position": [
+        1040,
+        40
+      ],
+      "parameters": {
+        "method": "GET",
+        "url": "={{ $json.image_download_url }}",
+        "authentication": "none",
+        "sendHeaders": true,
+        "headerParameters": {
+          "parameters": [
+            {
+              "name": "Authorization",
+              "value": "Bearer change-me-secret"
+            }
+          ]
+        },
+        "options": {
+          "response": {
+            "response": {
+              "responseFormat": "file"
+            }
+          }
+        }
+      }
+    },
+    {
+      "id": "e1b2c3d4-0007-4000-8000-000000000007",
+      "name": "Send Photo",
+      "type": "n8n-nodes-base.telegram",
+      "typeVersion": 1.2,
+      "position": [
+        1280,
+        40
+      ],
+      "parameters": {
+        "resource": "message",
+        "operation": "sendPhoto",
+        "chatId": "={{ $('API Handler').item.json.chat_id }}",
+        "binaryData": true,
+        "binaryPropertyName": "data",
+        "additionalFields": {
+          "caption": "={{ $('API Handler').item.json.caption || '' }}"
+        }
+      },
+      "credentials": {
+        "telegramApi": {
+          "id": "QvBMEbwPATFj3PSB",
+          "name": "Telegram account UET-SMG"
+        }
+      }
+    },
+    {
+      "id": "e1b2c3d4-0008-4000-8000-000000000008",
+      "name": "Download Document",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.4,
+      "position": [
+        1040,
+        200
+      ],
+      "parameters": {
+        "method": "GET",
+        "url": "={{ $json.document_download_url }}",
+        "authentication": "none",
+        "sendHeaders": true,
+        "headerParameters": {
+          "parameters": [
+            {
+              "name": "Authorization",
+              "value": "Bearer change-me-secret"
+            }
+          ]
+        },
+        "options": {
+          "response": {
+            "response": {
+              "responseFormat": "file"
+            }
+          }
+        }
+      }
+    },
+    {
+      "id": "e1b2c3d4-0009-4000-8000-000000000009",
+      "name": "Send Document",
+      "type": "n8n-nodes-base.telegram",
+      "typeVersion": 1.2,
+      "position": [
+        1280,
+        200
+      ],
+      "parameters": {
+        "resource": "message",
+        "operation": "sendDocument",
+        "chatId": "={{ $('API Handler').item.json.chat_id }}",
+        "binaryData": true,
+        "binaryPropertyName": "data",
+        "additionalFields": {
+          "caption": "={{ $('API Handler').item.json.caption || '' }}",
+          "fileName": "={{ $('API Handler').item.json.document_filename || 'download.zip' }}"
+        }
+      },
+      "credentials": {
+        "telegramApi": {
+          "id": "QvBMEbwPATFj3PSB",
+          "name": "Telegram account UET-SMG"
+        }
+      }
+    }
+  ],
+  "connections": {
+    "Telegram Trigger": {
+      "main": [
+        [
+          {
+            "node": "Route Command",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Route Command": {
+      "main": [
+        [
+          {
+            "node": "API Handler",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "API Handler": {
+      "main": [
+        [
+          {
+            "node": "Reply Router",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Reply Router": {
+      "main": [
+        [
+          {
+            "node": "Send Text",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Download Photo",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Download Document",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Send Text",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Download Photo": {
+      "main": [
+        [
+          {
+            "node": "Send Photo",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Download Document": {
+      "main": [
+        [
+          {
+            "node": "Send Document",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    }
+  },
+  "settings": {
+    "executionOrder": "v1"
+  }
+}

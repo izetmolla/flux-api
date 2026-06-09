@@ -1,0 +1,50 @@
+{
+  "name": "FLUX API — Download Model",
+  "nodes": [
+    {
+      "id": "c1b2c3d4-0001-4000-8000-000000000001",
+      "name": "Webhook",
+      "type": "n8n-nodes-base.webhook",
+      "typeVersion": 2.1,
+      "position": [0, 0],
+      "parameters": {
+        "httpMethod": "POST",
+        "path": "flux/models/download",
+        "responseMode": "lastNode",
+        "options": {}
+      },
+      "onError": "continueRegularOutput",
+      "webhookId": "flux-download-model"
+    },
+    {
+      "id": "c1b2c3d4-0002-4000-8000-000000000002",
+      "name": "Download Model",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.4,
+      "position": [280, 0],
+      "parameters": {
+        "method": "POST",
+        "url": "={{ 'http://192.168.80.248:8000/models/' + (($json.body && $json.body.model) || $json.model || 'schnell') + '/download' }}",
+        "authentication": "none",
+        "sendHeaders": true,
+        "headerParameters": {
+          "parameters": [
+            {
+              "name": "Authorization",
+              "value": "Bearer change-me-secret"
+            }
+          ]
+        },
+        "options": {}
+      }
+    }
+  ],
+  "connections": {
+    "Webhook": {
+      "main": [[{"node": "Download Model", "type": "main", "index": 0}]]
+    }
+  },
+  "settings": {
+    "executionOrder": "v1"
+  }
+}

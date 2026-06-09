@@ -1,0 +1,27 @@
+# API framework
+fastapi==0.111.0
+uvicorn[standard]==0.30.1
+python-multipart==0.0.9
+
+# Auth / HTTP
+httpx==0.27.0
+
+# Pydantic (FastAPI uses v2)
+pydantic==2.7.1
+
+# PyTorch is installed in the Dockerfile from the cu130 index (see Dockerfile).
+# GB10 (DGX Spark) needs cu130+; cu124 wheels lack sm_120/sm_121 kernels.
+
+# Diffusers ecosystem
+diffusers==0.31.0
+transformers==4.46.3
+accelerate==0.34.2
+safetensors==0.4.5
+sentencepiece==0.2.0
+protobuf>=4.25.0
+
+# Image handling
+Pillow==10.3.0
+
+# HuggingFace hub (model downloads)
+huggingface_hub==0.23.4
