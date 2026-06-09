@@ -38,6 +38,7 @@
 services:
 
   flux-api:
+    # image: izetmolla/flux-api:gpu 
     build:
       context: .
       dockerfile: Dockerfile
